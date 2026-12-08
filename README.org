@@ -15,6 +15,7 @@ Tree-Sitter major mode for OpenSCAD.
   - [[#vc][VC]]
   - [[#manual-installation][Manual installation]]
   - [[#doom-emacs][Doom Emacs]]
+- [[#flymake-checking][Flymake checking]]
 - [[#configuring-lsp-mode][Configuring lsp-mode]]
 #+END_QUOTE
 
@@ -145,6 +146,39 @@ Configure it in =DOOMDIR/config.el=:
 (use-package! scad-ts-mode)
 #+end_src
 #+html: </details>
+* Flymake checking
+
+Enable the OpenSCAD backend with =scad-ts-mode-enable-flymake=, or add it to
+the mode hook:
+
+#+begin_src elisp
+(add-hook 'scad-ts-mode-hook #'scad-ts-mode-enable-flymake)
+#+end_src
+
+Automatic checks parse a temporary copy of the current buffer through an
+OpenSCAD =use= driver. They report syntax errors in the buffer and its
+parsed dependencies without executing the top-level model. Unsaved edits
+are included in the check. Undefined-variable warnings, argument-value
+warnings, and assertion failures require evaluation.
+
+Run =M-x scad-ts-mode-flymake-check-evaluation= for an explicit evaluation
+check. Diagnostics appear through Flymake as OpenSCAD emits them. The next
+automatic syntax check replaces the evaluation diagnostics. A new check
+cancels the preceding check in that buffer.
+
+| Setting                                  | Default | Purpose                         |
+|------------------------------------------+---------+---------------------------------|
+| =scad-ts-mode-flymake-timeout=            | 5 s     | Automatic syntax check timeout  |
+| =scad-ts-mode-flymake-evaluation-timeout= | 30 s    | Explicit evaluation timeout     |
+| =scad-ts-mode-flymake-memory-limit=       | 512 MiB | Per-process resident memory     |
+
+Both check types also have a 1 MiB output limit. Memory is sampled every
+0.1 seconds where supported; this threshold is not an operating-system
+enforced allocation limit. When a limit stops a check, Flymake retains the
+diagnostics already received and reports that checking was incomplete.
+Closing the buffer, changing its major mode, or disabling the SCAD backend
+or Flymake cancels its process.
+
 * Configuring lsp-mode
 
 In =lsp-mode=, you should add =scad-ts-mode= to the major modes of =lsp-openscad=:

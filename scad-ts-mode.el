@@ -37,6 +37,7 @@
   (require 'cc-fonts)
   (require 'cl-lib))
 
+(require 'flymake)
 (require 'treesit)
 (require 'transient)
 
@@ -108,6 +109,30 @@ The value is a list of strings, each string being one argument.
 
 Example value: \\='(\"--backend=Manifold\" \"--enable=roof\" \"--enable=textmetrics\")"
   :type '(repeat string))
+
+(defcustom scad-ts-mode-flymake-timeout 5
+  "Maximum duration in seconds of an automatic OpenSCAD syntax check.
+Checks exceeding this duration are stopped and report incomplete
+diagnostics.  The value must be positive."
+  :type 'number
+  :group 'scad-ts)
+
+(defcustom scad-ts-mode-flymake-evaluation-timeout 30
+  "Maximum duration in seconds of an explicit OpenSCAD evaluation check.
+Used by `scad-ts-mode-flymake-check-evaluation'.  Checks exceeding this
+duration are stopped and report incomplete diagnostics.  The value must
+be positive."
+  :type 'number
+  :group 'scad-ts)
+
+(defcustom scad-ts-mode-flymake-memory-limit 512
+  "Resident memory threshold in MiB for an OpenSCAD Flymake process.
+Memory is sampled every 0.1 seconds when the operating system exposes
+resident memory usage through `process-attributes'.  This is a sampled
+threshold, not an operating system allocation limit.  The time limit
+still applies when memory usage is unavailable.  The value must be positive."
+  :type 'number
+  :group 'scad-ts)
 
 (defcustom scad-ts-mode-debug nil
   "Whether to allow debug logging.
@@ -1047,94 +1072,231 @@ written."
 
 (defvar-local scad-ts-mode--flymake-proc nil)
 
+(defvar scad-ts-mode--flymake-evaluate nil
+  "Non-nil while requesting a Flymake check that evaluates the model.")
+
 (defvar scad-ts-mode--openscad-found nil)
 
+(defconst scad-ts-mode--flymake-output-limit (* 1024 1024)
+  "Maximum number of output bytes accepted from one Flymake process.")
+
+(defun scad-ts-mode--flymake-stop ()
+  "Cancel the current buffer's OpenSCAD Flymake process."
+  (let ((proc scad-ts-mode--flymake-proc))
+    ;; Deleting a process can run its sentinel synchronously.
+    (setq scad-ts-mode--flymake-proc nil)
+    (when (and proc (process-live-p proc))
+      (delete-process proc))))
+
+(defun scad-ts-mode--flymake-mode-changed ()
+  "Cancel OpenSCAD checking when Flymake is disabled."
+  (unless (bound-and-true-p flymake-mode)
+    (scad-ts-mode--flymake-stop)))
+
+(defun scad-ts-mode--flymake-diagnostic (text buffer infile directory)
+  "Parse an OpenSCAD diagnostic in TEXT for BUFFER.
+INFILE is the temporary source file.  Resolve other filenames relative
+to DIRECTORY or the directory containing INFILE."
+  (when (string-match
+         "^\\(ERROR\\|WARNING\\): \\(.*?\\),? in file \\(.*\\), line \\([0-9]+\\)\r?$"
+         text)
+    (let* ((type (if (equal (match-string 1 text) "ERROR") :error :warning))
+           (message (match-string 2 text))
+           (file (match-string 3 text))
+           (line (string-to-number (match-string 4 text)))
+           (temporary-path (expand-file-name file (file-name-directory infile)))
+           (source-path (expand-file-name file directory)))
+      (if (or (equal file (file-name-nondirectory infile))
+              (file-equal-p temporary-path infile)
+              (file-equal-p source-path infile))
+          (when-let* ((region (with-current-buffer buffer
+                               (save-restriction
+                                 (widen)
+                                 (flymake-diag-region buffer line)))))
+            (flymake-make-diagnostic buffer (car region) (cdr region)
+                                     type message))
+        (flymake-make-diagnostic
+         (file-truename
+          (if (file-exists-p temporary-path) temporary-path source-path))
+         (cons line 1) nil type message)))))
+
 (defun scad-ts-mode-flymake (report-fn &rest _args)
-  "Flymake backend, diagnostics are passed to REPORT-FN."
+  "Report OpenSCAD syntax diagnostics to REPORT-FN as output arrives.
+Parse a temporary copy through a `use' driver without executing its
+top-level model.  Use `scad-ts-mode-flymake-check-evaluation' to check
+runtime warnings and assertions as well."
+  (unless (and (numberp (if scad-ts-mode--flymake-evaluate
+                           scad-ts-mode-flymake-evaluation-timeout
+                         scad-ts-mode-flymake-timeout))
+               (> (if scad-ts-mode--flymake-evaluate
+                      scad-ts-mode-flymake-evaluation-timeout
+                    scad-ts-mode-flymake-timeout) 0)
+               (numberp scad-ts-mode-flymake-memory-limit)
+               (> scad-ts-mode-flymake-memory-limit 0))
+    (user-error "OpenSCAD Flymake time and memory limits must be positive"))
   (unless scad-ts-mode--openscad-found
     (setq scad-ts-mode--openscad-found (executable-find
                                         scad-ts-mode-openscad-command))
     (unless scad-ts-mode--openscad-found
       (user-error "Cannot find `%s'" scad-ts-mode-openscad-command)))
   (let* ((buffer (current-buffer))
+         (directory default-directory)
          (infile (make-temp-file "scad-ts-mode-flymake-" nil ".scad"))
-         (outfile (concat (file-name-sans-extension infile) ".ast")))
-    (when (and scad-ts-mode--flymake-proc
-               (process-live-p scad-ts-mode--flymake-proc))
-      (scad-ts-mode--debug 'flymake "Cancelling flymake process in buffer %s"
-                           buffer)
-      (delete-process scad-ts-mode--flymake-proc))
-    (scad-ts-mode--write-current-buffer infile)
-    (with-environment-variables
-        (("OPENSCADPATH"
-          (if-let* ((path (getenv "OPENSCADPATH")))
-              (concat default-directory path-separator path)
-            default-directory)))
-      (let ((cmd-args (append (list scad-ts-mode--openscad-found "-o"
-                                    outfile infile)
-                              scad-ts-mode-openscad-extra-args)))
-        (when scad-ts-mode-debug
-          (scad-ts-mode--debug 'flymake "Running flymake command '%s' in %s"
-                               (string-join (delq nil cmd-args) " ")
-                               (current-buffer)))
-        (setq scad-ts-mode--flymake-proc
-              (make-process
-               :name "scad-ts-flymake"
-               :noquery t
-               :connection-type 'pipe
-               :buffer (generate-new-buffer " *scad-ts-flymake*")
-               :command cmd-args
-               :sentinel
-               (lambda (proc event)
-                 (let ((proc-status (process-status proc)))
-                   (when scad-ts-mode-debug
-                     (scad-ts-mode--debug 'flymake "Flymake process event: %s, status: %s"
-                                          event
-                                          proc-status))
-                   (unless (process-live-p proc)
-                     (let ((proc-ex-status (process-exit-status proc))
-                           (proc-buff (process-buffer proc)))
-                       (scad-ts-mode--debug 'flymake "Flymake process exit status %s"
-                                            proc-ex-status)
-                       (unwind-protect
-                           (cond
-                            ((not
-                              (and (buffer-live-p buffer)
-                                   (eq proc
-                                       (buffer-local-value
-                                        'scad-ts-mode--flymake-proc
-                                        buffer))))
-                             (flymake-log :warning
-                                          "process %s obsolete" proc))
-                            ((zerop proc-ex-status)
-                             (with-current-buffer (process-buffer proc)
-                               (goto-char (point-min))
-                               (let (diags)
-                                 (while (search-forward-regexp
-                                         "^\\(ERROR\\|WARNING\\): \\(.*?\\),? in file [^,]+, line \\([0-9]+\\)"
-                                         nil t)
-                                   (let ((msg (match-string 2))
-                                         (type (if (equal (match-string 1)
-                                                          "ERROR")
-                                                   :error :warning))
-                                         (region (flymake-diag-region
-                                                  buffer
-                                                  (string-to-number
-                                                   (match-string 3)))))
-                                     (push (flymake-make-diagnostic buffer
-                                                                    (car region)
-                                                                    (cdr region)
-                                                                    type
-                                                                    msg)
+         (outfile (concat (file-name-sans-extension infile) ".ast"))
+         (driver (unless scad-ts-mode--flymake-evaluate
+                   (concat (file-name-sans-extension infile) "-driver.scad")))
+         (seen (make-hash-table :test #'equal))
+         (pending "")
+         (output "")
+         (output-bytes 0)
+         (timeout (if scad-ts-mode--flymake-evaluate
+                      scad-ts-mode-flymake-evaluation-timeout
+                    scad-ts-mode-flymake-timeout))
+         (memory-limit scad-ts-mode-flymake-memory-limit)
+         timer stop-reason diags)
+    (scad-ts-mode--flymake-stop)
+    (add-hook 'kill-buffer-hook #'scad-ts-mode--flymake-stop nil t)
+    (add-hook 'change-major-mode-hook #'scad-ts-mode--flymake-stop nil t)
+    (add-hook 'flymake-mode-hook #'scad-ts-mode--flymake-mode-changed nil t)
+    (cl-labels
+        ((current-p (proc)
+           (and (buffer-live-p buffer)
+                (eq proc (buffer-local-value 'scad-ts-mode--flymake-proc buffer))))
+         (stop-check (proc reason)
+           (setq stop-reason reason)
+           (delete-process proc))
+         (collect-output (chunk)
+           (setq pending (concat pending chunk))
+           (let (end changed)
+             (while (setq end (string-match "\n" pending))
+               (let ((line (substring pending 0 end)))
+                 (setq pending (substring pending (1+ end)))
+                 (unless (gethash line seen)
+                   (when-let* ((diag (scad-ts-mode--flymake-diagnostic
+                                     line buffer infile directory)))
+                     (puthash line t seen)
+                     (push diag diags)
+                     (setq changed t)))))
+             (when changed
+               (funcall report-fn (reverse diags)))))
+         (cleanup (&optional proc)
+           (when timer (cancel-timer timer))
+           ;; Finished process objects must not retain diagnostic closures.
+           (when proc
+             (set-process-filter proc #'ignore)
+             (set-process-sentinel proc #'ignore))
+           (ignore-errors (delete-file outfile))
+           (when driver (ignore-errors (delete-file driver)))
+           (ignore-errors (delete-file infile))))
+      (condition-case err
+          (progn
+            (scad-ts-mode--write-current-buffer infile)
+            (when driver
+              (with-temp-file driver
+                (insert "use <" (file-name-nondirectory infile) ">\n")))
+            (with-environment-variables
+                (("OPENSCADPATH"
+                  (if-let* ((path (getenv "OPENSCADPATH")))
+                      (concat directory path-separator path)
+                    directory)))
+              (let ((cmd-args (append (list scad-ts-mode--openscad-found "-o"
+                                            outfile (or driver infile))
+                                      scad-ts-mode-openscad-extra-args)))
+                (scad-ts-mode--debug 'flymake "Running flymake command '%s' in %s"
+                                     (string-join cmd-args " ") buffer)
+                (setq scad-ts-mode--flymake-proc
+                      (make-process
+                       :name "scad-ts-flymake"
+                       :noquery t
+                       :connection-type 'pipe
+                       :command cmd-args
+                       :filter
+                       (lambda (proc chunk)
+                         (when (current-p proc)
+                           (cl-incf output-bytes (string-bytes chunk))
+                           (if (> output-bytes scad-ts-mode--flymake-output-limit)
+                               (stop-check proc "output limit exceeded")
+                             ;; Retain a bounded tail for command failure reports.
+                             (setq output (concat output chunk))
+                             (when (> (length output) 4096)
+                               (setq output (substring output -4096)))
+                             (collect-output chunk))))
+                       :sentinel
+                       (lambda (proc event)
+                         (unless (process-live-p proc)
+                           (unwind-protect
+                               (when (current-p proc)
+                                 (scad-ts-mode--debug
+                                  'flymake "Flymake process %s (exit %s): %s"
+                                  (process-status proc) (process-exit-status proc)
+                                  (string-trim event))
+                                 (unless (string-empty-p pending)
+                                   (collect-output "\n"))
+                                 (when stop-reason
+                                   (let ((region (with-current-buffer buffer
+                                                   (save-restriction
+                                                     (widen)
+                                                     (flymake-diag-region buffer 1)))))
+                                     (push (flymake-make-diagnostic
+                                            buffer (car region) (cdr region) :warning
+                                            (format "OpenSCAD check stopped: %s; diagnostics may be incomplete"
+                                                    stop-reason))
                                            diags)))
-                                 (funcall report-fn (nreverse diags)))))
+                                 (if (or diags
+                                         (and (eq (process-status proc) 'exit)
+                                              (zerop (process-exit-status proc))))
+                                     (funcall report-fn (reverse diags))
+                                   (funcall
+                                    report-fn :panic :explanation
+                                    (format "OpenSCAD %s (exit %s): %s"
+                                            (string-trim event)
+                                            (process-exit-status proc)
+                                            (string-trim output)))))
+                             (cleanup proc))))))
+                (let ((proc scad-ts-mode--flymake-proc)
+                      (deadline (+ (float-time) timeout)))
+                  (setq timer
+                        (run-at-time
+                         0.1 0.1
+                         (lambda ()
+                           (cond
+                            ((not (process-live-p proc)) (cleanup proc))
+                            ((not (current-p proc)) (delete-process proc))
+                            ((>= (float-time) deadline)
+                             (stop-check proc (format "%g-second time limit exceeded"
+                                                      timeout)))
                             (t
-                             (when scad-ts-mode-debug
-                               (scad-ts-mode--debug 'flymake "Flymake process is died"))))
-                         (ignore-errors (delete-file outfile))
-                         (ignore-errors (delete-file infile))
-                         (when (buffer-live-p proc-buff)
-                           (kill-buffer proc-buff)))))))))))))
+                             (let ((rss (ignore-errors
+                                          (alist-get 'rss
+                                                     (process-attributes
+                                                      (process-id proc))))))
+                               (when (and (numberp rss)
+                                          (> rss (* 1024 memory-limit)))
+                                 (stop-check proc
+                                             (format "%g MiB memory threshold exceeded"
+                                                     memory-limit)))))))))))))
+        (error
+         (cleanup)
+         (signal (car err) (cdr err)))))))
+
+(defun scad-ts-mode-flymake-check-evaluation ()
+  "Check the current model's evaluation with OpenSCAD and Flymake.
+Evaluate the current buffer contents, including unsaved edits, to report
+runtime warnings and assertion failures.  Enable the SCAD Flymake backend
+if needed.  Subsequent automatic checks perform syntax checking and replace
+these diagnostics.
+
+The process is bounded by `scad-ts-mode-flymake-evaluation-timeout',
+`scad-ts-mode-flymake-memory-limit', and the backend's output limit."
+  (interactive)
+  (unless (derived-mode-p 'scad-ts-mode)
+    (user-error "Evaluation checking requires scad-ts-mode"))
+  (add-hook 'flymake-diagnostic-functions #'scad-ts-mode-flymake nil t)
+  (unless (bound-and-true-p flymake-mode)
+    (let ((flymake-start-on-flymake-mode nil))
+      (flymake-mode 1)))
+  (let ((scad-ts-mode--flymake-evaluate t))
+    (flymake-start nil t)))
 
 (defun scad-ts-mode-enable-flymake ()
   "Enable Flymake diagnostics by adding the SCAD backend function locally."
@@ -1145,8 +1307,9 @@ written."
       (flymake-mode 1))))
 
 (defun scad-ts-mode-disable-flymake ()
-  "Remove the local Flymake diagnostic function hook for this mode."
+  "Disable the SCAD Flymake backend and cancel its current process."
   (interactive)
+  (scad-ts-mode--flymake-stop)
   (remove-hook 'flymake-diagnostic-functions #'scad-ts-mode-flymake 'local))
 
 
