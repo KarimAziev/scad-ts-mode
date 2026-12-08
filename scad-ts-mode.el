@@ -888,6 +888,27 @@ Argument FUNCTIONS is a list of function names used to match builtins."
             ((ternary_expression ["?" ":"]
               @font-lock-operator-face))))))
 
+(defun scad-ts-mode--expression-anchor (_node parent _bol)
+  "Return the containing line's indentation for an expression chain.
+PARENT is the parent of the node being indented.  Consecutive let,
+assert, and echo expressions share their enclosing expression's anchor."
+  (while (member (treesit-node-type parent)
+                 '("let_expression" "assert_expression" "echo_expression"))
+    (setq parent (treesit-node-parent parent)))
+  (save-excursion
+    (goto-char (treesit-node-start parent))
+    (back-to-indentation)
+    (point)))
+
+(defun scad-ts-mode--binary-expression-anchor (_node parent _bol)
+  "Return the first operand's position for a binary expression.
+PARENT is the parent of the node being indented.  Nested binary
+expressions share the outermost binary expression's anchor."
+  (while (equal (treesit-node-type (treesit-node-parent parent))
+                "binary_expression")
+    (setq parent (treesit-node-parent parent)))
+  (treesit-node-start parent))
+
 (defvar scad-ts-mode--indent-rules
   `((openscad
      ((parent-is "source_file") column-0 0)
@@ -897,6 +918,13 @@ Argument FUNCTIONS is a list of function names used to match builtins."
      ((node-is "else") standalone-parent 0)
      ((parent-is "block") standalone-parent scad-ts-indent-offset)
      ((parent-is "transform_chain") parent-bol scad-ts-indent-offset)
+     ((parent-is "function_item") parent-bol scad-ts-indent-offset)
+     ((parent-is "\\`\\(?:let_expression\\|assert_expression\\|echo_expression\\)\\'")
+      scad-ts-mode--expression-anchor scad-ts-indent-offset)
+     ((parent-is "\\`\\(?:list_comprehension\\|for_clause\\|each\\)\\'")
+      parent-bol scad-ts-indent-offset)
+     ((parent-is "binary_expression") scad-ts-mode--binary-expression-anchor 0)
+     ((parent-is "ternary_expression") parent 0)
      ((match nil "arguments" nil 2 nil)
       (nth-sibling 1) 0)
      ((match nil "parameters" nil 2 nil)

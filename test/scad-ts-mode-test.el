@@ -1,4 +1,4 @@
-;;; scad-ts-mode-test.el --- Fontification tests -*- lexical-binding: t; -*-
+;;; scad-ts-mode-test.el --- Major mode tests -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 
@@ -95,6 +95,96 @@
                        (get-text-property (1+ index) 'face)))))
     (should (eq (scad-ts-mode-test--face "positive") 'font-lock-string-face))
     (should-not (eq (scad-ts-mode-test--face "second") 'font-lock-keyword-face))))
+
+(defun scad-ts-mode-test--indent (expected &optional offset)
+  "Check indentation of EXPECTED with indentation step OFFSET.
+Start with missing or excessive indentation and check repeatability."
+  (unless (treesit-language-available-p 'openscad)
+    (ert-skip "OpenSCAD grammar unavailable"))
+  (dolist (prefix '("" "                              "))
+    (with-temp-buffer
+      (insert (replace-regexp-in-string
+               "^[ \t]*\\([^ \t\n]\\)" (concat prefix "\\1") expected))
+      (delay-mode-hooks (scad-ts-mode))
+      (setq-local scad-ts-indent-offset (or offset 2))
+      (should-not (treesit-node-check
+                   (treesit-buffer-root-node 'openscad) 'has-error))
+      (indent-region (point-min) (point-max))
+      (should (equal (buffer-string) expected))
+      (indent-region (point-min) (point-max))
+      (should (equal (buffer-string) expected)))))
+
+(ert-deftest scad-ts-mode-test-indent-expression-chains ()
+  (scad-ts-mode-test--indent
+   (concat "function example(x) =\n"
+           "  let (a = [x,\n"
+           "            x + 1])\n"
+           "  assert(x > 0\n"
+           "         && x < 10,\n"
+           "         \"range\")\n"
+           "  assert(is_list(a), \"list\")\n"
+           "  echo(a)\n"
+           "  let (b = a[0])\n"
+           "  [b, a[1]];\n")))
+
+(ert-deftest scad-ts-mode-test-indent-function-results ()
+  (dolist (expression '("let (a = x)" "assert(x > 0)" "echo(x)"))
+    (scad-ts-mode-test--indent
+     (format "function f(x) = %s\n  x;\n" expression)))
+  (scad-ts-mode-test--indent "function f(x) =\n  x + 1;\n")
+  (scad-ts-mode-test--indent
+   "module m() {\n  function f(x) =\n    let (a = x)\n    a;\n}\n"))
+
+(ert-deftest scad-ts-mode-test-indent-comprehensions ()
+  (scad-ts-mode-test--indent
+   (concat "function f(x) =\n"
+           "  let (a = x)\n"
+           "  [\"footprint\", [for (side = [-1, 1]) each\n"
+           "    [[side, a],\n"
+           "     [side, -a]]],\n"
+           "   \"size\", a];\n"))
+  (scad-ts-mode-test--indent
+   (concat "function f(x) =\n"
+           "  [for (side = [-1, 1])\n"
+           "    each\n"
+           "      [[side, x],\n"
+           "       [side, -x]]];\n")))
+
+(ert-deftest scad-ts-mode-test-indent-custom-offset ()
+  (scad-ts-mode-test--indent
+   "function f(x) =\n    let (a = x)\n    assert(a > 0)\n    a;\n" 4))
+
+(ert-deftest scad-ts-mode-test-indent-ternary-in-arguments ()
+  (scad-ts-mode-test--indent
+   (concat "module example() {\n"
+           "  translate([0,\n"
+           "             0,\n"
+           "             header_height + (h / 2) +\n"
+           "             (show_ai_hat\n"
+           "              ? ai_hat_header_height\n"
+           "              : 0)]) {\n"
+           "    if (show_ai_hat) {\n"
+           "      ai_hat(center=false);\n"
+           "    }\n"
+           "  }\n"
+           "}\n")))
+
+(ert-deftest scad-ts-mode-test-indent-nested-ternaries ()
+  (scad-ts-mode-test--indent
+   (concat "function choose(a, b) =\n"
+           "  a\n"
+           "  ? (b\n"
+           "     ? 1\n"
+           "     : 2)\n"
+           "  : b\n"
+           "    ? 3\n"
+           "    : 4;\n"))
+  (scad-ts-mode-test--indent
+   (concat "function choose(a, b) =\n"
+           "  a ? b\n"
+           "      ? 1\n"
+           "      : 2\n"
+           "  : 3;\n")))
 
 (provide 'scad-ts-mode-test)
 ;;; scad-ts-mode-test.el ends here
